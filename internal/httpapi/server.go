@@ -86,6 +86,12 @@ func handlePlayback(w http.ResponseWriter, r *http.Request, runtime *Runtime) er
 		}
 	}
 	if channel == nil {
+		if r.Context().Err() == nil {
+			runtime.Logger.Warn("unknown channel", map[string]any{
+				"channelId": channelID,
+				"error":     errChannelNotFound,
+			})
+		}
 		return errChannelNotFound
 	}
 
@@ -97,6 +103,13 @@ func handlePlayback(w http.ResponseWriter, r *http.Request, runtime *Runtime) er
 
 	if streamURL := channel.StreamURL; strings.HasPrefix(streamURL, "rtsp://") || strings.HasPrefix(streamURL, "rtsps://") {
 		if err := rtsp.Relay(r.Context(), w, streamURL, runtime.Logger); err != nil {
+			if r.Context().Err() == nil {
+				runtime.Logger.Error("channel playback failed", map[string]any{
+					"channelId":   channel.ID,
+					"channelName": channel.Name,
+					"error":       err,
+				})
+			}
 			return err
 		}
 		return nil

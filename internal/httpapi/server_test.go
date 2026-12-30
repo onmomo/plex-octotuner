@@ -17,19 +17,39 @@ import (
 	"plex-octotuner/internal/config"
 )
 
-type testLogger struct {
-	mu    sync.Mutex
-	calls []string
+type testLogEntry struct {
+	level   string
+	message string
+	context any
 }
 
-func (l *testLogger) Info(message string, context any)  { l.append(message) }
-func (l *testLogger) Warn(message string, context any)  { l.append(message) }
-func (l *testLogger) Error(message string, context any) { l.append(message) }
+type testLogger struct {
+	mu      sync.Mutex
+	calls   []string
+	entries []testLogEntry
+}
 
-func (l *testLogger) append(message string) {
+func (l *testLogger) Info(message string, context any)  { l.record("info", message, context) }
+func (l *testLogger) Warn(message string, context any)  { l.record("warn", message, context) }
+func (l *testLogger) Error(message string, context any) { l.record("error", message, context) }
+
+func (l *testLogger) record(level, message string, context any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.calls = append(l.calls, message)
+	l.entries = append(l.entries, testLogEntry{level: level, message: message, context: context})
+}
+
+func (l *testLogger) entriesForLevel(level string) []testLogEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	matching := make([]testLogEntry, 0, len(l.entries))
+	for _, entry := range l.entries {
+		if entry.level == level {
+			matching = append(matching, entry)
+		}
+	}
+	return matching
 }
 
 func TestHandlePlaybackRedirectsHttpUpstream(t *testing.T) {
@@ -283,6 +303,139 @@ func TestHandlePlaybackReturnsErrorWhenRtspRelayEndsBeforeFirstMedia(t *testing.
 	}
 	if got := recorder.Header().Get("Content-Type"); strings.Contains(got, "video/mp2t") {
 		t.Fatalf("unexpected content-type after pre-media failure: %q", got)
+	}
+}
+
+func TestAutoPlaybackFailureIsLoggedAsError(t *testing.T) {
+	tcpPort := reserveTCPPort(t)
+	aggregateURL := fmt.Sprintf("rtsp://127.0.0.1:%d/stream?freq=354&x_pmt=44", tcpPort)
+
+	store := channels.NewStore(&testLogger{})
+	store.ReplaceFromRaw(`#EXTM3U
+#EXTINF:-1,RTSP Channel
+` + aggregateURL)
+
+	logger := &testLogger{}
+	handler := NewHandler(&Runtime{
+		Config: config.Config{
+			FriendlyName:      "octotuner",
+			DeviceID:          "105A1B22",
+			DeviceAuth:        "octotuner-105A1B22",
+			AdvertisedBaseURL: mustParseURL(t, "http://127.0.0.1:34400"),
+			TunerCount:        4,
+		},
+		Logger: logger,
+		Store:  store,
+	})
+
+	channel := store.GetChannels()[0]
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/auto/v"+channel.ID, nil)
+
+	handler.ServeHTTP(recorder, request)
+
+	if got, want := recorder.Code, http.StatusInternalServerError; got != want {
+		t.Fatalf("status code = %d, want %d", got, want)
+	}
+
+	entries := logger.entriesForLevel("error")
+	if len(entries) != 1 {
+		t.Fatalf("error entries = %d, want 1", len(entries))
+	}
+	fields, ok := entries[0].context.(map[string]any)
+	if !ok {
+		t.Fatalf("error context = %T, want map[string]any", entries[0].context)
+	}
+	if got, want := fields["channelId"], channel.ID; got != want {
+		t.Errorf("channelId = %v, want %v", got, want)
+	}
+	if got, want := fields["channelName"], "RTSP Channel"; got != want {
+		t.Errorf("channelName = %v, want %v", got, want)
+	}
+	if got := fmt.Sprint(fields["error"]); !strings.Contains(got, "connection refused") {
+		t.Errorf("error = %q, want it to mention connection refused", got)
+	}
+}
+
+func TestAutoUnknownChannelIsLoggedAsWarning(t *testing.T) {
+	store := channels.NewStore(&testLogger{})
+	store.ReplaceFromRaw(`#EXTM3U
+#EXTINF:-1,HTTP Channel
+http://example.com/stream`)
+
+	logger := &testLogger{}
+	handler := NewHandler(&Runtime{
+		Config: config.Config{
+			FriendlyName:      "octotuner",
+			DeviceID:          "105A1B22",
+			DeviceAuth:        "octotuner-105A1B22",
+			AdvertisedBaseURL: mustParseURL(t, "http://127.0.0.1:34400"),
+			TunerCount:        4,
+		},
+		Logger: logger,
+		Store:  store,
+	})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/auto/vmissing", nil)
+
+	handler.ServeHTTP(recorder, request)
+
+	if got, want := recorder.Code, http.StatusNotFound; got != want {
+		t.Fatalf("status code = %d, want %d", got, want)
+	}
+	warnings := logger.entriesForLevel("warn")
+	if len(warnings) != 1 {
+		t.Fatalf("warn entries = %d, want 1", len(warnings))
+	}
+	fields, ok := warnings[0].context.(map[string]any)
+	if !ok {
+		t.Fatalf("warn context = %T, want map[string]any", warnings[0].context)
+	}
+	if got, want := fields["channelId"], "missing"; got != want {
+		t.Errorf("channelId = %v, want %v", got, want)
+	}
+	if got := len(logger.entriesForLevel("error")); got != 0 {
+		t.Errorf("error entries = %d, want 0 for unknown channel", got)
+	}
+}
+
+func TestAutoPlaybackFailureIsNotLoggedWhenClientDisconnects(t *testing.T) {
+	tcpPort := reserveTCPPort(t)
+	aggregateURL := fmt.Sprintf("rtsp://127.0.0.1:%d/stream?freq=354&x_pmt=44", tcpPort)
+
+	store := channels.NewStore(&testLogger{})
+	store.ReplaceFromRaw(`#EXTM3U
+#EXTINF:-1,RTSP Channel
+` + aggregateURL)
+
+	logger := &testLogger{}
+	handler := NewHandler(&Runtime{
+		Config: config.Config{
+			FriendlyName:      "octotuner",
+			DeviceID:          "105A1B22",
+			DeviceAuth:        "octotuner-105A1B22",
+			AdvertisedBaseURL: mustParseURL(t, "http://127.0.0.1:34400"),
+			TunerCount:        4,
+		},
+		Logger: logger,
+		Store:  store,
+	})
+
+	channel := store.GetChannels()[0]
+	request := httptest.NewRequest(http.MethodGet, "/auto/v"+channel.ID, nil)
+	ctx, cancel := context.WithCancel(request.Context())
+	cancel()
+	request = request.WithContext(ctx)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if got := len(logger.entriesForLevel("error")); got != 0 {
+		t.Errorf("error entries = %d, want 0 after client disconnect", got)
+	}
+	if got := len(logger.entriesForLevel("warn")); got != 0 {
+		t.Errorf("warn entries = %d, want 0 after client disconnect", got)
 	}
 }
 
