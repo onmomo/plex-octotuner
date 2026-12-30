@@ -2,6 +2,7 @@ package rtsp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -567,6 +568,305 @@ func TestRelaySendsTeardownOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestRelaySendsTeardownWhenPlayFails(t *testing.T) {
+	tcpPort := reserveTCPPort(t)
+	aggregateURL := fmt.Sprintf("rtsp://127.0.0.1:%d/stream?freq=354&x_pmt=44", tcpPort)
+
+	logger := &testLogger{}
+	listener := mustListenTCP(t, tcpPort)
+	defer listener.Close()
+
+	teardownSeen := make(chan map[string]string, 1)
+
+	go serveRtspFixture(t, listener, func(method, target string, requestHeaders map[string]string, writeResponse func(string)) {
+		cseq := requestHeaders["cseq"]
+		if cseq == "" {
+			cseq = "1"
+		}
+
+		switch method {
+		case "DESCRIBE":
+			sdp := strings.Join([]string{
+				"v=0",
+				"o=- 0 0 IN IP4 127.0.0.1",
+				"s=octopus",
+				"t=0 0",
+				"a=control:*",
+				"m=video 0 RTP/AVP 33",
+				"c=IN IP4 0.0.0.0",
+				"a=control:track1",
+			}, "\r\n")
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Content-Type: application/sdp",
+				fmt.Sprintf("Content-Length: %d", len(sdp)),
+				"",
+				sdp,
+			}, "\r\n"))
+		case "SETUP":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"Transport: RTP/AVP/TCP;interleaved=0-1",
+				"",
+				"",
+			}, "\r\n"))
+		case "PLAY":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 457 Invalid Session",
+				"CSeq: " + cseq,
+				"",
+				"",
+			}, "\r\n"))
+		case "TEARDOWN":
+			select {
+			case teardownSeen <- requestHeaders:
+			default:
+			}
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"",
+				"",
+			}, "\r\n"))
+		default:
+			t.Fatalf("unexpected RTSP method %q target %q", method, target)
+		}
+	})
+
+	recorder := httptest.NewRecorder()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Relay(context.Background(), recorder, aggregateURL, logger)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected Relay() to return an error when PLAY fails")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Relay() to return after PLAY failure")
+	}
+
+	select {
+	case headers := <-teardownSeen:
+		if got, want := headers["session"], "12345678"; got != want {
+			t.Fatalf("TEARDOWN session = %q, want %q", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected TEARDOWN after PLAY failure")
+	}
+}
+
+func TestRelayTimesOutWaitingForRtspResponse(t *testing.T) {
+	setTestDuration(t, &rtspResponseTimeout, 200*time.Millisecond)
+
+	tcpPort := reserveTCPPort(t)
+	aggregateURL := fmt.Sprintf("rtsp://127.0.0.1:%d/stream", tcpPort)
+
+	logger := &testLogger{}
+	listener := mustListenTCP(t, tcpPort)
+	defer listener.Close()
+
+	go serveRtspFixture(t, listener, func(method, target string, requestHeaders map[string]string, writeResponse func(string)) {
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	recorder := httptest.NewRecorder()
+	err := Relay(ctx, recorder, aggregateURL, logger)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected relay to fail when the server never answers")
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("relay took %v to fail, expected it to respect the response timeout", elapsed)
+	}
+}
+
+func TestRelayTcpStreamEndsCleanlyAfterIdleTimeout(t *testing.T) {
+	setTestDuration(t, &tcpFirstPacketTimeout, 500*time.Millisecond)
+	setTestDuration(t, &tcpIdleTimeout, 300*time.Millisecond)
+
+	tcpPort := reserveTCPPort(t)
+	aggregateURL := fmt.Sprintf("rtsp://127.0.0.1:%d/stream", tcpPort)
+	tsPayload := buildTsPacket(0x77)
+
+	logger := &testLogger{}
+	listener := mustListenTCP(t, tcpPort)
+	defer listener.Close()
+
+	go serveRtspFixture(t, listener, func(method, target string, requestHeaders map[string]string, writeResponse func(string)) {
+		cseq := requestHeaders["cseq"]
+		if cseq == "" {
+			cseq = "1"
+		}
+
+		switch method {
+		case "DESCRIBE":
+			sdp := strings.Join([]string{
+				"v=0",
+				"o=- 0 0 IN IP4 127.0.0.1",
+				"s=octopus",
+				"t=0 0",
+				"a=control:*",
+				"m=video 0 RTP/AVP 33",
+				"c=IN IP4 0.0.0.0",
+				"a=control:track1",
+			}, "\r\n")
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Content-Type: application/sdp",
+				fmt.Sprintf("Content-Length: %d", len(sdp)),
+				"",
+				sdp,
+			}, "\r\n"))
+		case "SETUP":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"Transport: RTP/AVP/TCP;interleaved=0-1",
+				"",
+				"",
+			}, "\r\n"))
+		case "PLAY":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"",
+				"",
+			}, "\r\n"))
+			writeResponse(string(buildInterleavedFrame(0, buildRtpPacket(tsPayload, 1))))
+		case "TEARDOWN":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"",
+				"",
+			}, "\r\n"))
+		default:
+			t.Fatalf("unexpected RTSP method %q", method)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	recorder := httptest.NewRecorder()
+	err := Relay(ctx, recorder, aggregateURL, logger)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Relay() error = %v", err)
+	}
+	if got := recorder.Body.String(); got != string(tsPayload) {
+		t.Fatalf("unexpected body, got %d bytes", len(got))
+	}
+	if !logger.has("info", "rtsp relay media started") {
+		t.Fatal("expected media-start log")
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("relay took %v to finish, expected the idle timeout to end the stream", elapsed)
+	}
+}
+
+func TestRelayTcpStreamTimesOutWaitingForFirstPacket(t *testing.T) {
+	setTestDuration(t, &tcpFirstPacketTimeout, 300*time.Millisecond)
+
+	tcpPort := reserveTCPPort(t)
+	aggregateURL := fmt.Sprintf("rtsp://127.0.0.1:%d/stream", tcpPort)
+
+	logger := &testLogger{}
+	listener := mustListenTCP(t, tcpPort)
+	defer listener.Close()
+
+	go serveRtspFixture(t, listener, func(method, target string, requestHeaders map[string]string, writeResponse func(string)) {
+		cseq := requestHeaders["cseq"]
+		if cseq == "" {
+			cseq = "1"
+		}
+
+		switch method {
+		case "DESCRIBE":
+			sdp := strings.Join([]string{
+				"v=0",
+				"o=- 0 0 IN IP4 127.0.0.1",
+				"s=octopus",
+				"t=0 0",
+				"a=control:*",
+				"m=video 0 RTP/AVP 33",
+				"c=IN IP4 0.0.0.0",
+				"a=control:track1",
+			}, "\r\n")
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Content-Type: application/sdp",
+				fmt.Sprintf("Content-Length: %d", len(sdp)),
+				"",
+				sdp,
+			}, "\r\n"))
+		case "SETUP":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"Transport: RTP/AVP/TCP;interleaved=0-1",
+				"",
+				"",
+			}, "\r\n"))
+		case "PLAY":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"",
+				"",
+			}, "\r\n"))
+		case "TEARDOWN":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"",
+				"",
+			}, "\r\n"))
+		default:
+			t.Fatalf("unexpected RTSP method %q", method)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	recorder := httptest.NewRecorder()
+	err := Relay(ctx, recorder, aggregateURL, logger)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected relay to fail when no RTP packet arrives")
+	}
+	if !strings.Contains(err.Error(), "first RTP packet") {
+		t.Fatalf("error = %v, want it to mention the first RTP packet timeout", err)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("relay took %v to fail, expected the first-packet timeout", elapsed)
+	}
+}
+
 func TestRelayDiagnosticsLogsGapsAndSummary(t *testing.T) {
 	logger := &testLogger{}
 	diagnostics := createRelayDiagnostics(logger, "tcp", "rtsp://127.0.0.1:554/stream")
@@ -765,6 +1065,73 @@ func TestPumpUdpReturnsHandlerError(t *testing.T) {
 	}
 }
 
+func TestPumpInterleavedHandlesChunkedAndPartialReads(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	connection := newRtspConnection(client)
+
+	sentinel := errors.New("stop pumping")
+
+	smallFrame := buildInterleavedFrame(0, buildRtpPacket(buildTsPacket(0x11), 1))
+	keepAlive := []byte("RTSP/1.0 200 OK\r\n\r\n")
+	largeFrame := buildInterleavedFrame(0, buildRtpPacket(make([]byte, 5000), 2))
+
+	var payloads [][]byte
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- connection.pumpInterleaved(context.Background(), func(payload []byte) error {
+			payloads = append(payloads, payload)
+			if len(payloads) == 2 {
+				return sentinel
+			}
+			return nil
+		})
+	}()
+
+	go func() {
+		writeInChunks(t, server, smallFrame, 50)
+		writeInChunks(t, server, keepAlive, 7)
+		writeInChunks(t, server, largeFrame, 1000)
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("pumpInterleaved() error = %v, want %v", err, sentinel)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpInterleaved did not finish")
+	}
+
+	if len(payloads) != 2 {
+		t.Fatalf("got %d payloads, want 2", len(payloads))
+	}
+	if !bytes.Equal(payloads[0], smallFrame[4:]) {
+		t.Fatalf("first payload = %d bytes, want %d bytes", len(payloads[0]), len(smallFrame)-4)
+	}
+	if !bytes.Equal(payloads[1], largeFrame[4:]) {
+		t.Fatalf("second payload = %d bytes, want %d bytes", len(payloads[1]), len(largeFrame)-4)
+	}
+}
+
+func writeInChunks(t *testing.T, conn net.Conn, data []byte, chunkSize int) {
+	t.Helper()
+
+	for len(data) > 0 {
+		chunk := chunkSize
+		if chunk > len(data) {
+			chunk = len(data)
+		}
+		if _, err := conn.Write(data[:chunk]); err != nil {
+			t.Errorf("Write() error = %v", err)
+			return
+		}
+		data = data[chunk:]
+	}
+}
+
 func reserveTCPPort(t *testing.T) int {
 	t.Helper()
 
@@ -908,6 +1275,14 @@ func parseClientPort(t *testing.T, transport string) int {
 		t.Fatalf("expected RTCP port %d, got %d", first+1, second)
 	}
 	return first
+}
+
+func setTestDuration(t *testing.T, target *time.Duration, value time.Duration) {
+	t.Helper()
+
+	original := *target
+	*target = value
+	t.Cleanup(func() { *target = original })
 }
 
 func mustDialUDP(t *testing.T, port int) *net.UDPConn {
