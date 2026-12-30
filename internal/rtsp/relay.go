@@ -54,9 +54,11 @@ var (
 	tcpIdleTimeout        = 5 * time.Second
 )
 
-const readBufferSize = 4096
-
-const maxRtspResponseBytes = 32 << 20
+const (
+	minReadSize          = 4096
+	readStorageSize      = 64 << 10
+	maxRtspResponseBytes = 1 << 20
+)
 
 var rtspResponsePrefix = []byte("RTSP/1.0")
 
@@ -69,7 +71,7 @@ func Relay(ctx context.Context, w http.ResponseWriter, streamURL string, logger 
 		return fmt.Errorf("unsupported RTSP scheme %q", parsedURL.Scheme)
 	}
 
-	socket, err := connectRtspSocket(parsedURL)
+	socket, err := connectRtspSocket(ctx, parsedURL)
 	if err != nil {
 		return err
 	}
@@ -149,7 +151,7 @@ func bestEffortTeardown(connection *rtspConnection, playURL *url.URL, sessionID 
 	}, teardownTimeout)
 }
 
-func connectRtspSocket(streamURL *url.URL) (net.Conn, error) {
+func connectRtspSocket(ctx context.Context, streamURL *url.URL) (net.Conn, error) {
 	port := streamURL.Port()
 	if port == "" {
 		if streamURL.Scheme == "rtsps" {
@@ -162,9 +164,10 @@ func connectRtspSocket(streamURL *url.URL) (net.Conn, error) {
 
 	dialer := &net.Dialer{Timeout: rtspDialTimeout}
 	if streamURL.Scheme == "rtsps" {
-		return tls.DialWithDialer(dialer, "tcp", address, &tls.Config{ServerName: streamURL.Hostname()})
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: &tls.Config{ServerName: streamURL.Hostname()}}
+		return tlsDialer.DialContext(ctx, "tcp", address)
 	}
-	return dialer.Dial("tcp", address)
+	return dialer.DialContext(ctx, "tcp", address)
 }
 
 func negotiateTransport(ctx context.Context, connection *rtspConnection, logger Logger, setupURL *url.URL) (*rtspResponse, *relayTransport, error) {
@@ -172,6 +175,11 @@ func negotiateTransport(ctx context.Context, connection *rtspConnection, logger 
 		resp, err := connection.request("SETUP", setupURL, map[string]string{
 			"Transport": candidate,
 		})
+		var refused *rtspStatusError
+		if err != nil && !errors.As(err, &refused) {
+			// The connection is unusable: a late answer would be taken for the next request.
+			return nil, nil, err
+		}
 		if err == nil {
 			parsedKind, parseErr := parseNegotiatedTransport(resp)
 			if parseErr == nil && parsedKind == "tcp" {
@@ -317,7 +325,7 @@ func streamMedia(
 			diagnostics.recordRtpPacket(packet)
 			payload, err := depacketizeRtpPayload(packet)
 			if err != nil {
-				return nil
+				return err
 			}
 			if len(payload) == 0 {
 				return nil
@@ -502,9 +510,20 @@ func parseSdpTrack(body string, streamURL *url.URL) (*mediaTrack, error) {
 	}, nil
 }
 
+type rtspStatusError struct {
+	method     string
+	statusCode int
+}
+
+func (e *rtspStatusError) Error() string {
+	return fmt.Sprintf("rtsp %s failed with status %d", e.method, e.statusCode)
+}
+
 type rtspConnection struct {
-	conn        net.Conn
+	conn net.Conn
+	// buffer holds the unread bytes; it is always a slice of storage.
 	buffer      []byte
+	storage     []byte
 	cseq        int
 	deadlineMu  sync.Mutex
 	readAborted bool
@@ -564,36 +583,32 @@ func (c *rtspConnection) requestWithTimeout(method string, url *url.URL, headers
 		return nil, err
 	}
 	if resp.statusCode < 200 || resp.statusCode >= 300 {
-		return nil, fmt.Errorf("rtsp %s failed with status %d", method, resp.statusCode)
+		return nil, &rtspStatusError{method: method, statusCode: resp.statusCode}
 	}
 	return resp, nil
 }
 
 func (c *rtspConnection) pumpInterleaved(ctx context.Context, handle func([]byte) error) error {
+	// Only media packets extend the deadline, so RTCP or stray bytes can't keep a dead stream open.
 	started := false
+	if err := c.setReadDeadline(time.Now().Add(tcpFirstPacketTimeout)); err != nil {
+		return err
+	}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		timeout := tcpFirstPacketTimeout
-		if started {
-			timeout = tcpIdleTimeout
-		}
-		if err := c.setReadDeadline(time.Now().Add(timeout)); err != nil {
-			return err
-		}
-
 		if len(c.buffer) == 0 {
 			if err := c.readMore(ctx); err != nil {
-				return classifyPumpReadError(err, started)
+				return classifyPumpReadError(ctx, err, started)
 			}
 			continue
 		}
 
 		if bytes.HasPrefix(c.buffer, rtspResponsePrefix) {
 			if _, err := c.readResponse(); err != nil {
-				return classifyPumpReadError(err, started)
+				return classifyPumpReadError(ctx, err, started)
 			}
 			continue
 		}
@@ -601,7 +616,7 @@ func (c *rtspConnection) pumpInterleaved(ctx context.Context, handle func([]byte
 		if c.buffer[0] != interleavedFrameMarker {
 			if !c.dropLeadingGarbage() {
 				if err := c.readMore(ctx); err != nil {
-					return classifyPumpReadError(err, started)
+					return classifyPumpReadError(ctx, err, started)
 				}
 			}
 			continue
@@ -609,7 +624,7 @@ func (c *rtspConnection) pumpInterleaved(ctx context.Context, handle func([]byte
 
 		if len(c.buffer) < 4 {
 			if err := c.readMore(ctx); err != nil {
-				return classifyPumpReadError(err, started)
+				return classifyPumpReadError(ctx, err, started)
 			}
 			continue
 		}
@@ -618,7 +633,7 @@ func (c *rtspConnection) pumpInterleaved(ctx context.Context, handle func([]byte
 		totalLength := 4 + frameLength
 		if len(c.buffer) < totalLength {
 			if err := c.readMore(ctx); err != nil {
-				return classifyPumpReadError(err, started)
+				return classifyPumpReadError(ctx, err, started)
 			}
 			continue
 		}
@@ -630,16 +645,22 @@ func (c *rtspConnection) pumpInterleaved(ctx context.Context, handle func([]byte
 		if channel%2 != 0 {
 			continue
 		}
+		if _, err := depacketizeRtpPayload(payload); err != nil {
+			continue
+		}
 		if err := handle(payload); err != nil {
 			return err
 		}
 		started = true
+		if err := c.setReadDeadline(time.Now().Add(tcpIdleTimeout)); err != nil {
+			return err
+		}
 	}
 }
 
-func classifyPumpReadError(err error, started bool) error {
-	if err == nil {
-		return nil
+func classifyPumpReadError(ctx context.Context, err error, started bool) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -706,11 +727,7 @@ func (c *rtspConnection) readMore(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if spare := cap(c.buffer) - len(c.buffer); spare < readBufferSize {
-		grown := make([]byte, len(c.buffer), len(c.buffer)+readBufferSize)
-		copy(grown, c.buffer)
-		c.buffer = grown
-	}
+	c.reserveReadSpace()
 	n, err := c.conn.Read(c.buffer[len(c.buffer):cap(c.buffer)])
 	c.buffer = c.buffer[:len(c.buffer)+n]
 	if err != nil && ctx.Err() != nil {
@@ -719,11 +736,37 @@ func (c *rtspConnection) readMore(ctx context.Context) error {
 	return err
 }
 
+// reserveReadSpace moves the unread bytes to the front of storage when little space is left
+// behind them. Packets and responses are copied out before, so nothing else refers to it.
+func (c *rtspConnection) reserveReadSpace() {
+	if cap(c.buffer)-len(c.buffer) >= minReadSize {
+		return
+	}
+	if len(c.buffer)+minReadSize > len(c.storage) {
+		size := 2 * (len(c.buffer) + minReadSize)
+		if size < readStorageSize {
+			size = readStorageSize
+		}
+		c.storage = make([]byte, size)
+	}
+	n := copy(c.storage, c.buffer)
+	c.buffer = c.storage[:n]
+}
+
+// dropLeadingGarbage skips to the next interleaved frame or RTSP message and reports whether
+// parsing can go on without more data.
 func (c *rtspConnection) dropLeadingGarbage() bool {
 	for i := 0; i < len(c.buffer); i++ {
 		if c.buffer[i] == interleavedFrameMarker {
-			c.buffer = c.buffer[i:]
-			return true
+			if len(c.buffer)-i < 5 {
+				c.buffer = c.buffer[i-1:]
+				return false
+			}
+			if isPlausibleFrame(c.buffer[i:]) {
+				c.buffer = c.buffer[i:]
+				return true
+			}
+			continue
 		}
 		if bytes.HasPrefix(c.buffer[i:], rtspResponsePrefix) {
 			c.buffer = c.buffer[i:]
@@ -736,6 +779,13 @@ func (c *rtspConnection) dropLeadingGarbage() bool {
 	}
 	c.buffer = nil
 	return true
+}
+
+// isPlausibleFrame tells a real frame from a stray '$' byte: RTP and RTCP both start with
+// version 2, and neither is shorter than 8 bytes.
+func isPlausibleFrame(data []byte) bool {
+	length := int(data[2])<<8 | int(data[3])
+	return length >= 8 && data[4]>>6 == rtpVersion
 }
 
 func pumpUdp(ctx context.Context, transport *relayTransport, handle func([]byte) error) error {

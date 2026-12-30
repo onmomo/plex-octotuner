@@ -1322,6 +1322,137 @@ func TestPumpInterleavedDropsLeadingGarbage(t *testing.T) {
 	}
 }
 
+func TestPumpInterleavedSkipsStrayFrameMarker(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	connection := newRtspConnection(client)
+	frame := buildInterleavedFrame(0, buildRtpPacket(buildTsPacket(0x11), 1))
+	sentinel := errors.New("stop pumping")
+
+	var payload []byte
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- connection.pumpInterleaved(context.Background(), func(packet []byte) error {
+			payload = packet
+			return sentinel
+		})
+	}()
+
+	// The stray marker claims a frame of about 60 KB, and arrives in two halves.
+	go func() {
+		_, _ = server.Write([]byte("xx$\x00"))
+		_, _ = server.Write([]byte("\xf0\x00\x01yy"))
+		_, _ = server.Write(frame)
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("pumpInterleaved() error = %v, want %v", err, sentinel)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpInterleaved waited for a false frame")
+	}
+	if !bytes.Equal(payload, frame[4:]) {
+		t.Fatalf("payload = %d bytes, want %d bytes", len(payload), len(frame)-4)
+	}
+}
+
+func TestPumpInterleavedOnlyMediaExtendsTheDeadline(t *testing.T) {
+	setTestDuration(t, &tcpFirstPacketTimeout, 200*time.Millisecond)
+	setTestDuration(t, &tcpIdleTimeout, 200*time.Millisecond)
+
+	for _, test := range []struct {
+		name    string
+		media   bool
+		wantErr bool
+	}{
+		{name: "before the first packet", wantErr: true},
+		{name: "after the first packet", media: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+
+			connection := newRtspConnection(client)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- connection.pumpInterleaved(context.Background(), func([]byte) error { return nil })
+			}()
+
+			go func() {
+				if test.media {
+					_, _ = server.Write(buildInterleavedFrame(0, buildRtpPacket(buildTsPacket(0x11), 1)))
+				}
+				rtcp := buildInterleavedFrame(1, []byte{0x80, 200, 0, 1, 0, 0, 0, 1})
+				for {
+					if _, err := server.Write(rtcp); err != nil {
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}()
+
+			select {
+			case err := <-errCh:
+				if (err != nil) != test.wantErr {
+					t.Fatalf("pumpInterleaved() error = %v, want error %v", err, test.wantErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("RTCP packets kept the silent stream open")
+			}
+		})
+	}
+}
+
+func TestRelayStopsAfterUnansweredSetup(t *testing.T) {
+	setTestDuration(t, &rtspResponseTimeout, 150*time.Millisecond)
+
+	listener := mustListenTCP(t, reserveTCPPort(t))
+	defer listener.Close()
+
+	setups := make(chan string, 8)
+	go serveRtspFixture(t, listener, func(method, target string, requestHeaders map[string]string, writeResponse func(string)) {
+		switch method {
+		case "DESCRIBE":
+			sdp := "v=0\r\nm=video 0 RTP/AVP 33\r\na=control:track1"
+			writeResponse(fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: %d\r\n\r\n%s", len(sdp), sdp))
+		case "SETUP":
+			setups <- requestHeaders["transport"]
+		}
+	})
+
+	err := Relay(context.Background(), httptest.NewRecorder(), "rtsp://"+listener.Addr().String()+"/stream", &testLogger{})
+	if err == nil {
+		t.Fatal("expected Relay() to fail when SETUP is never answered")
+	}
+	if got := len(setups); got != 1 {
+		t.Fatalf("got %d SETUP requests, want 1: a late answer would be taken for the next request", got)
+	}
+}
+
+func TestConnectRtspSocketStopsWithTheContext(t *testing.T) {
+	// A listener that never answers the TLS handshake keeps the connect call waiting.
+	listener := mustListenTCP(t, reserveTCPPort(t))
+	defer listener.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+
+	start := time.Now()
+	socket, err := connectRtspSocket(ctx, mustParseURL(t, "rtsps://"+listener.Addr().String()+"/stream"))
+	if err == nil {
+		socket.Close()
+		t.Fatal("expected connectRtspSocket() to fail")
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("connect took %v to stop after the client left", elapsed)
+	}
+}
+
 func TestReadResponseRejectsInvalidContentLength(t *testing.T) {
 	t.Run("negative", func(t *testing.T) {
 		client, server := net.Pipe()
