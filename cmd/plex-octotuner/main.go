@@ -98,16 +98,26 @@ func readEnv() map[string]string {
 	}
 }
 
+var playlistHTTPClient = &http.Client{Timeout: 15 * time.Second}
+var maxPlaylistBodyBytes = 10 * 1024 * 1024
+
 func fetchM3U(rawURL string) (string, error) {
-	response, err := http.Get(rawURL)
+	response, err := playlistHTTPClient.Get(rawURL)
 	if err != nil {
 		return "", err
 	}
 	defer response.Body.Close()
 
-	body, err := io.ReadAll(response.Body)
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return "", fmt.Errorf("playlist fetch returned status %s", response.Status)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(maxPlaylistBodyBytes)+1))
 	if err != nil {
 		return "", err
+	}
+	if len(body) > maxPlaylistBodyBytes {
+		return "", fmt.Errorf("playlist body exceeds %d bytes", maxPlaylistBodyBytes)
 	}
 	return string(body), nil
 }
@@ -178,11 +188,23 @@ func startRefreshLoop(
 			case <-stopCh:
 				return
 			case <-ticks:
-				if _, err := store.Refresh(func() (string, error) {
+			}
+
+			resultCh := make(chan error, 1)
+			go func() {
+				_, err := store.Refresh(func() (string, error) {
 					return fetch(cfg.M3UURL.String())
-				}); err != nil {
+				})
+				resultCh <- err
+			}()
+
+			select {
+			case err := <-resultCh:
+				if err != nil {
 					logger.Error("playlist refresh failed", err)
 				}
+			case <-stopCh:
+				return
 			}
 		}
 	}()

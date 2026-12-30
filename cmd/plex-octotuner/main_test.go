@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -213,6 +214,110 @@ func TestStartRefreshLoopRefreshesStoreAndKeepsLastGoodLineupOnFailure(t *testin
 	if len(channels) != 1 || channels[0].Name != "Updated" {
 		t.Fatalf("expected last good lineup to be retained, got %#v", channels)
 	}
+}
+
+func TestFetchM3URejectsNonSuccessStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no playlist here", http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	body, err := fetchM3U(server.URL)
+	if err == nil {
+		t.Fatalf("expected error for non-2xx status, got body %q", body)
+	}
+}
+
+func TestFetchM3UHonorsClientTimeout(t *testing.T) {
+	originalTimeout := playlistHTTPClient.Timeout
+	playlistHTTPClient.Timeout = 100 * time.Millisecond
+	defer func() { playlistHTTPClient.Timeout = originalTimeout }()
+
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.Write([]byte("#EXTM3U\n"))
+	}))
+	defer server.Close()
+	defer close(release)
+
+	resultCh := make(chan error, 1)
+	go func() {
+		_, err := fetchM3U(server.URL)
+		resultCh <- err
+	}()
+
+	select {
+	case err := <-resultCh:
+		if err == nil {
+			t.Fatal("expected timeout error for hanging playlist server")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fetchM3U did not return within 2s")
+	}
+}
+
+func TestFetchM3URejectsOversizedBody(t *testing.T) {
+	originalLimit := maxPlaylistBodyBytes
+	maxPlaylistBodyBytes = 64
+	defer func() { maxPlaylistBodyBytes = originalLimit }()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("#EXTM3U\n" + strings.Repeat("x", 200)))
+	}))
+	defer server.Close()
+
+	body, err := fetchM3U(server.URL)
+	if err == nil {
+		t.Fatalf("expected error for oversized body, got %d bytes", len(body))
+	}
+}
+
+func TestStartRefreshLoopStopDoesNotWaitForInFlightFetch(t *testing.T) {
+	cfg, err := config.Load(map[string]string{
+		"M3U_URL":                  "http://octopus.local/playlist.m3u",
+		"ADVERTISED_BASE_URL":      "http://192.168.1.50:34400",
+		"PLAYLIST_REFRESH_SECONDS": "1",
+	})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+
+	logger := logging.New()
+	store := channels.NewStore(logger)
+	store.ReplaceFromRaw("#EXTM3U\n#EXTINF:-1,Initial\nhttp://example.com/initial\n")
+
+	fetchStarted := make(chan struct{})
+	release := make(chan struct{})
+	ticks := make(chan time.Time, 2)
+	stop := startRefreshLoop(
+		cfg,
+		logger,
+		store,
+		func(rawURL string) (string, error) {
+			close(fetchStarted)
+			<-release
+			return "#EXTM3U\n#EXTINF:-1,Updated\nhttp://example.com/updated\n", nil
+		},
+		ticks,
+	)
+
+	ticks <- time.Now()
+	<-fetchStarted
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("stop() waited for the in-flight fetch")
+	}
+
+	close(release)
 }
 
 type discoveryHandleStub struct{}
