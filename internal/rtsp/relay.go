@@ -56,6 +56,8 @@ var (
 
 const readBufferSize = 4096
 
+const maxRtspResponseBytes = 32 << 20
+
 var rtspResponsePrefix = []byte("RTSP/1.0")
 
 func Relay(ctx context.Context, w http.ResponseWriter, streamURL string, logger Logger) error {
@@ -315,7 +317,7 @@ func streamMedia(
 			diagnostics.recordRtpPacket(packet)
 			payload, err := depacketizeRtpPayload(packet)
 			if err != nil {
-				return err
+				return nil
 			}
 			if len(payload) == 0 {
 				return nil
@@ -421,6 +423,7 @@ func parseSdpTrack(body string, streamURL *url.URL) (*mediaTrack, error) {
 	var aggregateControl string
 	var sections []mediaSection
 	var current *mediaSection
+	var skipping bool
 
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
@@ -430,6 +433,12 @@ func parseSdpTrack(body string, streamURL *url.URL) (*mediaTrack, error) {
 		switch {
 		case strings.HasPrefix(line, "m="):
 			parts := strings.Fields(line[2:])
+			if len(parts) < 3 {
+				current = nil
+				skipping = true
+				continue
+			}
+			skipping = false
 			current = &mediaSection{rtpmap: map[int]string{}}
 			for _, part := range parts[3:] {
 				if payload, err := strconv.Atoi(part); err == nil {
@@ -438,6 +447,9 @@ func parseSdpTrack(body string, streamURL *url.URL) (*mediaTrack, error) {
 			}
 			sections = append(sections, *current)
 		case strings.HasPrefix(line, "a=control:"):
+			if skipping {
+				continue
+			}
 			control := strings.TrimPrefix(line, "a=control:")
 			if current != nil {
 				sections[len(sections)-1].control = control
@@ -587,8 +599,10 @@ func (c *rtspConnection) pumpInterleaved(ctx context.Context, handle func([]byte
 		}
 
 		if c.buffer[0] != interleavedFrameMarker {
-			if err := c.readMore(ctx); err != nil {
-				return classifyPumpReadError(err, started)
+			if !c.dropLeadingGarbage() {
+				if err := c.readMore(ctx); err != nil {
+					return classifyPumpReadError(err, started)
+				}
 			}
 			continue
 		}
@@ -663,7 +677,14 @@ func (c *rtspConnection) readResponse() (*rtspResponse, error) {
 			bodyStart := headerEnd + 4
 			contentLength := 0
 			if raw := headers["content-length"]; raw != "" {
-				contentLength, _ = strconv.Atoi(raw)
+				parsed, err := strconv.Atoi(raw)
+				if err != nil {
+					return nil, fmt.Errorf("rtsp relay received an invalid Content-Length header: %w", err)
+				}
+				if parsed < 0 || parsed > maxRtspResponseBytes {
+					return nil, fmt.Errorf("rtsp relay received a Content-Length header out of range: %d", parsed)
+				}
+				contentLength = parsed
 			}
 			for len(c.buffer) < bodyStart+contentLength {
 				if err := c.readMore(context.Background()); err != nil {
@@ -696,6 +717,25 @@ func (c *rtspConnection) readMore(ctx context.Context) error {
 		return ctx.Err()
 	}
 	return err
+}
+
+func (c *rtspConnection) dropLeadingGarbage() bool {
+	for i := 0; i < len(c.buffer); i++ {
+		if c.buffer[i] == interleavedFrameMarker {
+			c.buffer = c.buffer[i:]
+			return true
+		}
+		if bytes.HasPrefix(c.buffer[i:], rtspResponsePrefix) {
+			c.buffer = c.buffer[i:]
+			return true
+		}
+		if len(c.buffer)-i < len(rtspResponsePrefix) && bytes.HasPrefix(rtspResponsePrefix, c.buffer[i:]) {
+			c.buffer = c.buffer[i:]
+			return false
+		}
+	}
+	c.buffer = nil
+	return true
 }
 
 func pumpUdp(ctx context.Context, transport *relayTransport, handle func([]byte) error) error {
@@ -753,6 +793,9 @@ func pumpUdp(ctx context.Context, transport *relayTransport, handle func([]byte)
 				return nil
 			}
 			return err
+		}
+		if _, err := depacketizeRtpPayload(buffer[:n]); err != nil {
+			continue
 		}
 		started = true
 		reorder.push(buffer[:n])

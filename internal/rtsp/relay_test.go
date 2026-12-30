@@ -68,6 +68,28 @@ func TestResolveControlURLPreservesAggregateQuery(t *testing.T) {
 	}
 }
 
+func TestParseSdpTrackSkipsShortMediaLine(t *testing.T) {
+	streamURL := mustParseURL(t, "rtsp://127.0.0.1:554/stream")
+	body := strings.Join([]string{
+		"v=0",
+		"m=video",
+		"a=control:track0",
+		"m=video 0 RTP/AVP 33",
+		"a=control:track1",
+	}, "\r\n")
+
+	track, err := parseSdpTrack(body, streamURL)
+	if err != nil {
+		t.Fatalf("parseSdpTrack() error = %v", err)
+	}
+	if got, want := track.setupURL.String(), "rtsp://127.0.0.1:554/track1"; got != want {
+		t.Fatalf("setupURL = %q, want %q", got, want)
+	}
+	if got, want := track.playURL.String(), "rtsp://127.0.0.1:554/track1"; got != want {
+		t.Fatalf("playURL = %q, want %q", got, want)
+	}
+}
+
 func TestUdpRtpReorderBufferReordersBurst(t *testing.T) {
 	var sequences []uint16
 	buffer := newUdpRtpReorderBuffer(func(packet []byte) {
@@ -782,6 +804,94 @@ func TestRelayTcpStreamEndsCleanlyAfterIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestRelayTcpStreamDropsInvalidRtpPackets(t *testing.T) {
+	setTestDuration(t, &tcpFirstPacketTimeout, 500*time.Millisecond)
+	setTestDuration(t, &tcpIdleTimeout, 300*time.Millisecond)
+
+	tcpPort := reserveTCPPort(t)
+	aggregateURL := fmt.Sprintf("rtsp://127.0.0.1:%d/stream", tcpPort)
+	tsPayload := buildTsPacket(0x88)
+	invalidPacket := buildRtpPacket(tsPayload, 1)
+	invalidPacket[0] = 0x40
+
+	logger := &testLogger{}
+	listener := mustListenTCP(t, tcpPort)
+	defer listener.Close()
+
+	go serveRtspFixture(t, listener, func(method, target string, requestHeaders map[string]string, writeResponse func(string)) {
+		cseq := requestHeaders["cseq"]
+		if cseq == "" {
+			cseq = "1"
+		}
+
+		switch method {
+		case "DESCRIBE":
+			sdp := strings.Join([]string{
+				"v=0",
+				"o=- 0 0 IN IP4 127.0.0.1",
+				"s=octopus",
+				"t=0 0",
+				"a=control:*",
+				"m=video 0 RTP/AVP 33",
+				"c=IN IP4 0.0.0.0",
+				"a=control:track1",
+			}, "\r\n")
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Content-Type: application/sdp",
+				fmt.Sprintf("Content-Length: %d", len(sdp)),
+				"",
+				sdp,
+			}, "\r\n"))
+		case "SETUP":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"Transport: RTP/AVP/TCP;interleaved=0-1",
+				"",
+				"",
+			}, "\r\n"))
+		case "PLAY":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"",
+				"",
+			}, "\r\n"))
+			writeResponse(string(buildInterleavedFrame(0, invalidPacket)))
+			writeResponse(string(buildInterleavedFrame(0, buildRtpPacket(tsPayload, 2))))
+		case "TEARDOWN":
+			writeResponse(strings.Join([]string{
+				"RTSP/1.0 200 OK",
+				"CSeq: " + cseq,
+				"Session: 12345678",
+				"",
+				"",
+			}, "\r\n"))
+		default:
+			t.Fatalf("unexpected RTSP method %q", method)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	recorder := httptest.NewRecorder()
+	err := Relay(ctx, recorder, aggregateURL, logger)
+	if err != nil {
+		t.Fatalf("Relay() error = %v", err)
+	}
+	if got := recorder.Body.String(); got != string(tsPayload) {
+		t.Fatalf("unexpected body, got %d bytes", len(got))
+	}
+	if !logger.has("info", "rtsp relay media started") {
+		t.Fatal("expected media-start log")
+	}
+}
+
 func TestRelayTcpStreamTimesOutWaitingForFirstPacket(t *testing.T) {
 	setTestDuration(t, &tcpFirstPacketTimeout, 300*time.Millisecond)
 
@@ -1065,6 +1175,61 @@ func TestPumpUdpReturnsHandlerError(t *testing.T) {
 	}
 }
 
+func TestPumpUdpDropsInvalidRtpPackets(t *testing.T) {
+	transport, err := createUdpTransport()
+	if err != nil {
+		t.Fatalf("createUdpTransport() error = %v", err)
+	}
+	defer transport.close()
+
+	var (
+		mu        sync.Mutex
+		sequences []uint16
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- pumpUdp(ctx, transport, func(packet []byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			sequences = append(sequences, parseRtpSequence(packet))
+			return nil
+		})
+	}()
+
+	sender := mustDialUDP(t, transport.clientRtpPort)
+	defer sender.Close()
+
+	invalidPackets := [][]byte{
+		{1, 2},
+		[]byte("not an rtp packet"),
+	}
+	for _, packet := range invalidPackets {
+		if _, err := sender.Write(packet); err != nil {
+			t.Fatalf("Write() error = %v", err)
+		}
+	}
+	if _, err := sender.Write(buildRtpPacket(buildTsPacket(0x11), 7)); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	got := fmt.Sprint(sequences)
+	mu.Unlock()
+	if got != "[7]" {
+		t.Fatalf("unexpected delivered sequences: got %s want [7]", got)
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("pumpUdp stopped on invalid packets: %v", err)
+	default:
+	}
+}
+
 func TestPumpInterleavedHandlesChunkedAndPartialReads(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
@@ -1114,6 +1279,90 @@ func TestPumpInterleavedHandlesChunkedAndPartialReads(t *testing.T) {
 	if !bytes.Equal(payloads[1], largeFrame[4:]) {
 		t.Fatalf("second payload = %d bytes, want %d bytes", len(payloads[1]), len(largeFrame)-4)
 	}
+}
+
+func TestPumpInterleavedDropsLeadingGarbage(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	connection := newRtspConnection(client)
+
+	frame := buildInterleavedFrame(0, buildRtpPacket(buildTsPacket(0x11), 1))
+	sentinel := errors.New("stop pumping")
+
+	var payloads [][]byte
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- connection.pumpInterleaved(context.Background(), func(payload []byte) error {
+			payloads = append(payloads, payload)
+			return sentinel
+		})
+	}()
+
+	go func() {
+		_, _ = server.Write([]byte("garbage!"))
+		_, _ = server.Write(frame)
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("pumpInterleaved() error = %v, want %v", err, sentinel)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpInterleaved did not finish")
+	}
+
+	if len(payloads) != 1 {
+		t.Fatalf("got %d payloads, want 1", len(payloads))
+	}
+	if !bytes.Equal(payloads[0], frame[4:]) {
+		t.Fatalf("payload = %d bytes, want %d bytes", len(payloads[0]), len(frame)-4)
+	}
+}
+
+func TestReadResponseRejectsInvalidContentLength(t *testing.T) {
+	t.Run("negative", func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+
+		connection := newRtspConnection(client)
+		go func() {
+			_, _ = server.Write([]byte("RTSP/1.0 200 OK\r\nContent-Length: -5\r\n\r\n"))
+		}()
+
+		if _, err := connection.readResponse(); err == nil {
+			t.Fatal("readResponse() error = nil, want error for negative Content-Length")
+		}
+	})
+
+	t.Run("too large", func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+
+		connection := newRtspConnection(client)
+		go func() {
+			_, _ = server.Write([]byte("RTSP/1.0 200 OK\r\nContent-Length: 1099511627776\r\n\r\n"))
+		}()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := connection.readResponse()
+			errCh <- err
+		}()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("readResponse() error = nil, want error for oversized Content-Length")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("readResponse() did not reject an oversized Content-Length")
+		}
+	})
 }
 
 func writeInChunks(t *testing.T, conn net.Conn, data []byte, chunkSize int) {
