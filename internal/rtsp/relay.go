@@ -146,10 +146,7 @@ func bestEffortTeardown(connection *rtspConnection, playURL *url.URL, sessionID 
 		return
 	}
 
-	_ = connection.conn.SetDeadline(time.Now().Add(teardownTimeout))
-	defer func() {
-		_ = connection.conn.SetDeadline(time.Time{})
-	}()
+	connection.beginTeardown()
 
 	_, _ = connection.requestWithTimeout("TEARDOWN", playURL, map[string]string{
 		"Session": sessionID,
@@ -532,6 +529,7 @@ type rtspConnection struct {
 	cseq        int
 	deadlineMu  sync.Mutex
 	readAborted bool
+	tearingDown bool
 }
 
 func newRtspConnection(conn net.Conn) *rtspConnection {
@@ -541,15 +539,27 @@ func newRtspConnection(conn net.Conn) *rtspConnection {
 func (c *rtspConnection) setReadDeadline(deadline time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
-	if c.readAborted {
+	if c.readAborted || c.tearingDown {
 		return nil
 	}
 	return c.conn.SetReadDeadline(deadline)
 }
 
+// beginTeardown gives TEARDOWN its own short deadline. A cancel that arrives late must not
+// cut off the answer, or the connection could close before the server has read the request.
+func (c *rtspConnection) beginTeardown() {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	c.tearingDown = true
+	_ = c.conn.SetDeadline(time.Now().Add(teardownTimeout))
+}
+
 func (c *rtspConnection) abortReads() {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
+	if c.tearingDown {
+		return
+	}
 	c.readAborted = true
 	_ = c.conn.SetReadDeadline(time.Now())
 }

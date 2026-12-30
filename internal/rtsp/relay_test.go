@@ -1408,6 +1408,24 @@ func TestPumpInterleavedOnlyMediaExtendsTheDeadline(t *testing.T) {
 	}
 }
 
+func TestTeardownWaitsForItsAnswerAfterALateCancel(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	connection := newRtspConnection(client)
+	connection.beginTeardown()
+	connection.abortReads()
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_, _ = server.Write([]byte("RTSP/1.0 200 OK\r\n\r\n"))
+	}()
+	if _, err := connection.readResponse(); err != nil {
+		t.Fatalf("readResponse() error = %v, want the answer to TEARDOWN", err)
+	}
+}
+
 func TestRelayErrorLeavesOutTheStreamURL(t *testing.T) {
 	err := Relay(context.Background(), httptest.NewRecorder(), "rtsp://user:secret@tuner:bad/stream", &testLogger{})
 	if err == nil {
