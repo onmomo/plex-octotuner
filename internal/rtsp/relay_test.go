@@ -1408,6 +1408,16 @@ func TestPumpInterleavedOnlyMediaExtendsTheDeadline(t *testing.T) {
 	}
 }
 
+func TestRelayErrorLeavesOutTheStreamURL(t *testing.T) {
+	err := Relay(context.Background(), httptest.NewRecorder(), "rtsp://user:secret@tuner:bad/stream", &testLogger{})
+	if err == nil {
+		t.Fatal("expected Relay() to reject the URL")
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatalf("error contains the password: %v", err)
+	}
+}
+
 func TestRelayStopsAfterUnansweredSetup(t *testing.T) {
 	setTestDuration(t, &rtspResponseTimeout, 150*time.Millisecond)
 

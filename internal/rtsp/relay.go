@@ -65,7 +65,12 @@ var rtspResponsePrefix = []byte("RTSP/1.0")
 func Relay(ctx context.Context, w http.ResponseWriter, streamURL string, logger Logger) error {
 	parsedURL, err := url.Parse(streamURL)
 	if err != nil {
-		return err
+		// The caller logs this error, so leave out the URL: it can hold a password.
+		var parseErr *url.Error
+		if errors.As(err, &parseErr) {
+			err = parseErr.Err
+		}
+		return fmt.Errorf("invalid stream URL: %w", err)
 	}
 	if parsedURL.Scheme != "rtsp" && parsedURL.Scheme != "rtsps" {
 		return fmt.Errorf("unsupported RTSP scheme %q", parsedURL.Scheme)
