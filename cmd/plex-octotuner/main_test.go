@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -95,6 +96,7 @@ func TestStartBridgeServicesBindsHTTPBeforeDiscovery(t *testing.T) {
 	discoverySawReadyHTTP := false
 
 	handle, server, boundListener, err := startBridgeServices(
+		context.Background(),
 		cfg,
 		logger,
 		store,
@@ -148,6 +150,7 @@ func TestStartBridgeServicesClosesBoundListenerWhenDiscoveryStartupFails(t *test
 	expectedErr := errors.New("discovery failed")
 
 	_, _, _, err = startBridgeServices(
+		context.Background(),
 		cfg,
 		logger,
 		store,
@@ -164,6 +167,105 @@ func TestStartBridgeServicesClosesBoundListenerWhenDiscoveryStartupFails(t *test
 	}
 	if !listener.isClosed() {
 		t.Fatal("expected listener to be closed on discovery startup failure")
+	}
+}
+
+func TestStartBridgeServicesUsesCancellableBaseContext(t *testing.T) {
+	cfg, err := config.Load(map[string]string{
+		"M3U_URL":             "http://octopus.local/playlist.m3u",
+		"ADVERTISED_BASE_URL": "http://192.168.1.50:34400",
+	})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+
+	logger := logging.New()
+	store := channels.NewStore(logger)
+	store.ReplaceFromRaw("#EXTM3U\n#EXTINF:-1,Channel One\nhttp://example.com/stream/1\n")
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	listener := newStubListener()
+
+	_, server, _, err := startBridgeServices(
+		baseCtx,
+		cfg,
+		logger,
+		store,
+		func(network, address string) (net.Listener, error) {
+			return listener, nil
+		},
+		func(server *http.Server, listener net.Listener) {},
+		func(runtime discovery.Runtime, options discovery.DiscoveryServerOptions) (discovery.Handle, error) {
+			return discoveryHandleStub{}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("startBridgeServices() error = %v", err)
+	}
+	if server.BaseContext == nil {
+		t.Fatal("expected http server to use a base context so running requests can be cancelled")
+	}
+	requestCtx := server.BaseContext(listener)
+	cancel()
+	if requestCtx.Err() == nil {
+		t.Fatal("expected request contexts to be cancelled with the base context")
+	}
+}
+
+func TestStopHTTPServerWaitsForRunningRequests(t *testing.T) {
+	originalTimeout := shutdownTimeout
+	shutdownTimeout = 200 * time.Millisecond
+	defer func() { shutdownTimeout = originalTimeout }()
+
+	baseCtx, cancelBaseContext := context.WithCancel(context.Background())
+	defer cancelBaseContext()
+
+	handlerStarted := make(chan struct{})
+	handlerFinished := make(chan struct{})
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(handlerStarted)
+			<-r.Context().Done()
+			close(handlerFinished)
+		}),
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	go func() { _ = server.Serve(listener) }()
+
+	go func() {
+		response, err := http.Get("http://" + listener.Addr().String() + "/")
+		if err == nil {
+			response.Body.Close()
+		}
+	}()
+
+	<-handlerStarted
+	cancelBaseContext()
+
+	done := make(chan error, 1)
+	go func() { done <- stopHTTPServer(server) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stopHTTPServer() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stopHTTPServer did not return within 2s")
+	}
+
+	select {
+	case <-handlerFinished:
+	default:
+		t.Fatal("expected the running request to finish after shutdown")
 	}
 }
 

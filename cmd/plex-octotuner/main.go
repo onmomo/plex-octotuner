@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -51,7 +52,9 @@ func main() {
 
 	logger.Info(fmt.Sprintf("loaded %d channels", len(store.GetChannels())), nil)
 
+	baseCtx, cancelBaseContext := context.WithCancel(context.Background())
 	discoveryHandle, server, _, err := startBridgeServices(
+		baseCtx,
 		cfg,
 		logger,
 		store,
@@ -81,8 +84,17 @@ func main() {
 	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
 	<-signalCh
 	stopRefreshLoop()
-	_ = server.Close()
+	cancelBaseContext()
+	_ = stopHTTPServer(server)
 	_ = discoveryHandle.Stop()
+}
+
+var shutdownTimeout = 2 * time.Second
+
+func stopHTTPServer(server *http.Server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return server.Shutdown(ctx)
 }
 
 func readEnv() map[string]string {
@@ -135,6 +147,7 @@ func startDiscovery(
 }
 
 func startBridgeServices(
+	baseCtx context.Context,
 	cfg config.Config,
 	logger *logging.Logger,
 	store *channels.Store,
@@ -149,8 +162,9 @@ func startBridgeServices(
 	})
 
 	server := &http.Server{
-		Addr:    fmt.Sprintf("0.0.0.0:%d", cfg.ServerPort),
-		Handler: handler,
+		Addr:        fmt.Sprintf("0.0.0.0:%d", cfg.ServerPort),
+		Handler:     handler,
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
 	}
 
 	listener, err := listen("tcp", server.Addr)
